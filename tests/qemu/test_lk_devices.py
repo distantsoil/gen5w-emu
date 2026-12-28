@@ -44,6 +44,7 @@ int main(int argc, char **argv) {
         root = Path(tmp)
         argv = [str(a.qemu.resolve()), '-M',
                 'gen5w-tcc803x-v1,lk-boot=on,diagnostic-micom=on,diagnostic-psci=on',
+                '-global', 'gen5w-tcc803x-micom-bsp-test.vehicle-peer=off',
                 '-global', f'gen5w-tcc803x-micom-bsp-test.vehicle-code={a.vehicle_code}',
                 '-nodefaults', '-display', 'none', '-serial', 'none', '-serial', 'null',
                 '-serial', f'unix:{root}/micom,server=on,wait=off', '-monitor', 'none', '-S',
