@@ -1,58 +1,22 @@
 # Gen5W on Windows
 
 A native Windows image builder and launcher for the repository's TCC803x QEMU
-machine. The runtime uses Vulkan compute rendering with a CPU fallback and
-opens the display in a separate SDL window. WSL and Swift are not required.
+machine. Windows support is an unshipped preview.
+
+## Run the portable preview
+
+On x86-64 Windows 10 (1903 or later) or Windows 11, extract the entire
+`Gen5W-windows-x64.zip` produced by the build below. Double-click
+`Gen5W/Gen5W.exe` in the extracted folder, not from inside the ZIP. Keep the
+extracted files together. No separate Python, Swift, WSL, or other build-tool
+installation is needed. The head-unit display opens in a separate SDL window.
+Vulkan rendering uses a compatible host driver when available and falls back
+to the CPU renderer otherwise.
+
 Bring your own authorized firmware: a compatible update folder (such as
-Nudl's `EV6` folder) or combined eMMC image, plus any required firmware-specific
-inputs. These files are not bundled.
-
-## Build the runtime
-
-Requirements:
-
-- x86-64 Windows 10 version 1903 or later, or Windows 11.
-- Python 3.11 or later, including Tcl/Tk (the standard Windows installer includes it).
-- Rust installed through rustup. The boot stub uses the repository's pinned toolchain.
-- Internet access for the initial toolchain and source downloads.
-- At least 24 GiB free for source preparation, plus space for your firmware images
-  and their growing writable overlays. The runtime build requires 8 GiB free.
-
-From a PowerShell window in the repository root:
-
-```powershell
-python scripts/runtime/windows_build.py --jobs 4
-```
-
-The helper installs a private MSYS2 CLANG64 build environment under `.build`,
-builds the pinned QEMU source with the Gen5W devices and SDL display, and
-packages the executables, boot stub, and required DLLs in
-`.build/windows-runtime`. It does not change the system PATH. This is a source
-build, not a download of an already-built emulator. Keep the packaged runtime
-files together; a standard upstream QEMU installation lacks the Gen5W machine.
-
-The runtime setup also installs private Windows ext4 filesystem tools. If you
-already built QEMU before the image builder was added, install just those tools:
-
-```powershell
-python scripts/runtime/windows_image_tools.py
-python -m pip install cryptography
-```
-
-The Python `cryptography` package is required for update-package building,
-not for opening an existing image. The ext4 tools are pinned official Cygwin
-packages with checked SHA512 digests, stored under `runtime/ext4`; no system
-Cygwin installation or PATH changes are needed. Their upstream e2fsprogs
-package is unmaintained. Use local drive paths, not UNC network shares, for
-image-building destinations.
-
-## Open the launcher
-
-Double-click **Gen5W.cmd** in this directory. Or, from the repository root:
-
-```powershell
-python -m supervisor.windows.gui
-```
+Nudl's `EV6` folder) or a combined eMMC image, plus any required firmware-specific
+inputs. These files are not bundled. Use local drive paths, not UNC network
+shares, for image-building destinations.
 
 ### Starting with a Nudl download
 
@@ -167,8 +131,8 @@ display, or closing the launcher stops its emulator.
 
 **Stop** requests a QEMU exit, not an Android shutdown. Shut down Android inside
 the guest first to save application data. If QEMU is forcibly stopped after the
-timeout, disk changes may not be saved. Do not interrupt image preparation by
-killing Python in Task Manager.
+timeout, disk changes may not be saved. Use **Cancel build** rather than
+force-quitting the launcher in Task Manager during image preparation.
 
 ### EV6 profile and physical NAV
 
@@ -194,8 +158,8 @@ install it or guarantee that its screen will open. Guest firmware must
 support the EV6 profile and physical key mapping.
 
 Settings also provides **Open runtime log** for launch failures or unexpected
-exits. The launcher remembers file choices after a successful start. Set
-`GEN5W_QEMU_DIR` before first launch to choose a runtime outside this tree.
+exits. The launcher remembers file choices after a successful start. For source
+runs, set `GEN5W_QEMU_DIR` before first launch to use a custom runtime folder.
 
 ## Images and saved changes
 
@@ -240,16 +204,71 @@ validated, even with map files present.
 
 Existing macOS and Linux launchers remain separate and retain their controls.
 
-## Focused checks
+## Build from source on Windows
 
-Run from the repository root with a desktop session available for Tk:
+These tools are for developers, not for running the extracted ZIP:
+
+- x64 Developer PowerShell for Visual Studio 2022, with Microsoft C++ Build
+  Tools and a Windows SDK.
+- Swift 6.2 or later, Git, and vcpkg (`VCPKG_ROOT` set). Use the dynamic
+  `x64-windows` triplet for `libarchive` and `openssl`, not a static triplet.
+- x64 CPython 3.11 or later with Tcl/Tk, `pefile` for staging and packaging,
+  and PyInstaller 6 or later for the ZIP only.
+- Rust via rustup for the pinned boot stub toolchain and `armv7r-none-eabi`
+  target. Internet access for initial downloads.
+- At least 24 GiB free for source preparation and 8 GiB free for the runtime
+  build, plus space for firmware, images, and growing writable overlays.
+
+From the repository root in x64 Developer PowerShell:
 
 ```powershell
-python -m unittest tests.test_windows_build tests.test_windows_runtime tests.test_windows_gui tests.test_windows_image_builder tests.test_windows_ext4
+python -m pip install pefile 'pyinstaller>=6'
+& "$env:VCPKG_ROOT\vcpkg.exe" install --triplet x64-windows libarchive openssl
+python scripts/runtime/windows_build.py --jobs 4
+$native = @(
+    '--vcpkg-triplet', "$env:VCPKG_ROOT\installed\x64-windows"
+    '--swift-runtime-dir', "$env:SystemDrive\Library\Swift\bin"
+    '--vc-runtime-dir', "$env:VCToolsRedistDir\x64\Microsoft.VC143.CRT"
+)
 ```
 
-Tests use synthetic packages and child processes, plus the installed native
-image/formatting tools where available. They check image construction,
-lifecycle and error handling. They do not establish that a particular
-firmware configuration reaches a usable Android UI or behaves like a real
-vehicle.
+Use the actual x64 Swift runtime DLL directory if it is installed elsewhere.
+The QEMU helper sets up private MSYS2 CLANG64 under `.build` and puts the
+custom QEMU, boot stub, DLLs, and pinned Cygwin ext4 tools in
+`.build/windows-runtime`. It does not change the system `PATH`. Upstream
+QEMU lacks the Gen5W machine.
+
+To stage the Swift bridge and its DLLs in that runtime and launch from source:
+
+```powershell
+python -m scripts.runtime.windows_package @native --stage-core
+python -m supervisor.windows.gui
+```
+
+To build a portable ZIP instead:
+
+```powershell
+python -m scripts.runtime.windows_package @native --output dist\Gen5W-windows-x64.zip
+```
+
+The output path must be new. The ZIP includes the launcher and its runtime;
+it does not contain firmware. Review third-party notices and
+corresponding-source obligations before distributing a build.
+
+## Focused checks
+
+From the repository root after building and staging the Windows runtime,
+use a desktop session for Tk. Add the dynamic vcpkg DLLs to the current
+shell's `PATH` for the Swift tests:
+
+```powershell
+python -m unittest discover -s tests -p 'test_windows_*.py'
+$env:PATH = "$env:VCPKG_ROOT\installed\x64-windows\bin;$env:PATH"
+swift test --package-path supervisor
+```
+
+These checks exercise packaging, image construction, process lifecycle, and
+error handling using synthetic inputs, with native bridge and filesystem
+checks where the tools are available. They do not establish that a
+particular firmware configuration reaches a usable Android UI or behaves
+like a real vehicle.

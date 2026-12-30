@@ -7,6 +7,7 @@ import tempfile
 import subprocess
 import unittest
 from unittest.mock import patch
+import xml.etree.ElementTree as ET
 
 SPEC = importlib.util.spec_from_file_location(
     'windows_build_helpers', Path(__file__).resolve().parents[1] / 'scripts/runtime/windows.py')
@@ -53,6 +54,13 @@ class WindowsBuildTests(unittest.TestCase):
             self.assertIn("if host_machine.system() != 'windows'", prepared)
             windows.prepare_source(source)
             self.assertEqual(meson.read_text(), prepared)
+            self.assertIn("depend_files: files('pc-bios/qemu-nsis.ico', 'gen5w-windows.manifest')",
+                          prepared)
+            self.assertEqual((source / 'version.rc').read_text().count(
+                '1 24 "gen5w-windows.manifest"'), 1)
+            manifest = ET.parse(source / 'gen5w-windows.manifest')
+            code_page = '{http://schemas.microsoft.com/SMI/2019/WindowsSettings}activeCodePage'
+            self.assertEqual(manifest.findtext(f'.//{code_page}'), 'UTF-8')
             patched = sdl2.read_text()
             self.assertEqual(patched.count(
                 "        scon->real_renderer = SDL_CreateRenderer(scon->real_window, -1,\n"
@@ -78,14 +86,32 @@ class WindowsBuildTests(unittest.TestCase):
             run('qemu-io.exe', '-f', 'qcow2', '-c', 'write -P 0x5a 0 512', image)
             run('qemu-io.exe', '-r', '-f', 'qcow2', '-c', 'read -P 0x5a 0 512', image)
 
-    def test_meson_uses_native_virtualenv_python(self):
+    @unittest.skipUnless(os.name == 'nt', 'Native Windows executable regression')
+    def test_native_swift_core_uses_the_staged_qemu_without_toolchain_path(self):
+        runtime = Path(__file__).resolve().parents[1] / '.build/windows-runtime'
+        bridge = runtime / 'Gen5WWindowsCore.exe'
+        if not bridge.is_file():
+            self.skipTest('Stage the native Windows Swift core first')
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            python = root / 'pyvenv/Scripts/python.exe'
-            python.parent.mkdir(parents=True)
-            python.touch()
-            self.assertEqual(windows.meson_command(root),
-                             [str(python), '-m', 'mesonbuild.mesonmain'])
+            vm = Path(temporary)
+            request = {'operation': 'qemuArguments', 'runtimeDirectory': str(runtime),
+                       'otp': str(vm / 'otp.bin'), 'overlay': str(vm / 'emmc.qcow2'), 'logs': str(vm)}
+            env = {**os.environ, 'PATH': str(Path(os.environ['SystemRoot']) / 'System32')}
+            output = subprocess.check_output([str(bridge)], input=json.dumps(request), env=env,
+                                             text=True, encoding='utf-8', timeout=10)
+        event = json.loads(output)
+        self.assertEqual(event['type'], 'result')
+        self.assertEqual(Path(event['result']['argv'][0]), runtime / 'qemu-system-aarch64.exe')
+
+    def test_meson_uses_native_virtualenv_python(self):
+        for directory in ('bin', 'Scripts'):
+            with self.subTest(directory=directory), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                python = root / 'pyvenv' / directory / 'python.exe'
+                python.parent.mkdir(parents=True)
+                python.touch()
+                self.assertEqual(windows.meson_command(root),
+                                 [str(python), '-m', 'mesonbuild.mesonmain'])
 
     def test_packages_transitive_dlls_and_rejects_missing_import(self):
         with tempfile.TemporaryDirectory() as temporary:

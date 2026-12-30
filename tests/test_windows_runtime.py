@@ -1,10 +1,8 @@
 """Controller fixtures exercise real child ownership, not a QEMU/firmware boot."""
 
 import json
-import os
 from pathlib import Path
 import queue
-import struct
 import subprocess
 import sys
 import tempfile
@@ -64,80 +62,16 @@ for line in sys.stdin:
         print("synthetic runtime failure", file=sys.stderr, flush=True)
         sys.exit(9)
     elif command["execute"] == "query-chardev":
-        reply = {"return": [{"label": "gen5w-adb", "filename": "disconnected:tcp:127.0.0.1:5555,server=on"}]}
-        print(json.dumps({**reply, "id": command["id"]}), flush=True)
+        devices = [{"label": "gen5w-adb", "filename": "disconnected:tcp:127.0.0.1:5555,server=on"}]
+        print(json.dumps({"return": [] if mode == "adb-unavailable" else devices,
+                          "id": command["id"]}), flush=True)
     elif command["execute"] == "quit" and mode != "stubborn":
         print("graceful QMP quit", file=sys.stderr, flush=True)
         sys.exit(0)
 '''
 
 
-def options(text):
-    """Decode QEMU's doubled-comma escaping independently of production code."""
-    fields, value, index = [], "", 0
-    while index < len(text):
-        if text[index:index + 2] == ",,":
-            value += ","
-            index += 2
-        elif text[index] == ",":
-            fields.append(value)
-            value = ""
-            index += 1
-        else:
-            value += text[index]
-            index += 1
-    return dict(field.split("=", 1) for field in fields + [value])
-
-
-def gpt_table():
-    table = bytearray(17_408)
-    table[510:512] = b"\x55\xaa"
-    table[512:520] = b"EFI PART"
-    struct.pack_into("<II", table, 592, 128, 128)
-    for index, name in enumerate(("boot", "boot_mirror", "recovery", "recovery_mirror", "splash", "splash_mirror")):
-        offset = 1024 + 128 * index
-        table[offset] = 1
-        struct.pack_into("<QQ", table, offset + 32, 100 + index * 100, 119 + index * 100)
-        encoded = name.encode("utf-16-le")
-        table[offset + 56:offset + 56 + len(encoded)] = encoded
-    return table
-
-
-class FakeTools:
-    def __init__(self, image):
-        self.image = image
-        self.info = {"format": "raw", "virtual-size": runtime.MIN_IMAGE_SIZE}
-        self.overlay_info = {}
-        self.table = bytes(17_408)
-        self.entries = []
-        self.calls = []
-        self.fail_copy = False
-
-    def __call__(self, name, *args):
-        assert name == "qemu-img.exe"
-        self.calls.append(args)
-        if args[0] == "info":
-            if Path(args[-1]) == self.image:
-                return json.dumps(self.info).encode()
-            return json.dumps({"format": "qcow2", "virtual-size": self.info["virtual-size"],
-                               "backing-filename-format": self.info["format"],
-                               "full-backing-filename": str(self.image), **self.overlay_info}).encode()
-        if args[0] == "create":
-            Path(args[-1]).write_bytes(b"synthetic overlay")
-        elif args[0] == "convert":
-            source, destination = options(args[3]), options(args[5])
-            assert Path(source["file.file.filename"]) == self.image
-            assert Path(destination["file.file.filename"]) != self.image
-            assert int(source["size"]) <= 32 * 1_048_576
-            if destination["file.driver"] == "raw":
-                Path(destination["file.file.filename"]).write_bytes(self.table)
-            elif self.fail_copy:
-                raise RuntimeError("synthetic mirror write failure")
-        elif args[0] == "map":
-            return json.dumps(self.entries).encode()
-        else:
-            raise AssertionError(args)
-        return b""
+OTP_SIZE = 65_536
 
 
 class RuntimeTests(unittest.TestCase):
@@ -152,22 +86,40 @@ class RuntimeTests(unittest.TestCase):
         self.image = self.root / "combined eMMC, 한글.raw"
         self.image.write_bytes(b"base must never change")
         self.emulator = runtime.Emulator(self.bundle, self.root / "state, é")
-        self.tools = FakeTools(self.image)
+        self.core_errors = {}
         self.mode = "ready"
         self.children = []
-        self.commands = []
         self.real_popen = subprocess.Popen
-        self.tool_patch = mock.patch.object(self.emulator, "_tool", side_effect=self.tools)
-        self.tool_patch.start()
-        self.addCleanup(self.tool_patch.stop)
+        core_patch = mock.patch.object(runtime, "request", side_effect=self.call_core)
+        core_patch.start()
+        self.addCleanup(core_patch.stop)
         self.popen_patch = mock.patch.object(runtime.subprocess, "Popen", side_effect=self.launch)
         self.popen_patch.start()
         self.addCleanup(self.popen_patch.stop)
         self.addCleanup(self.cleanup_children)
 
+    def call_core(self, runtime_dir, operation, **fields):
+        if operation in self.core_errors:
+            raise RuntimeError(self.core_errors[operation])
+        if operation == "inspectImage":
+            return {"format": "raw", "virtualSize": 25_742_558_208}
+        if operation == "prepareStorage":
+            vm = Path(fields["vmDirectory"])
+            overlay, otp = vm / "emmc.qcow2", vm / "otp.bin"
+            if not overlay.exists():
+                if not otp.exists():
+                    seed = fields.get("otpSeed")
+                    otp.write_bytes(Path(seed).read_bytes() if seed else bytes(OTP_SIZE))
+                overlay.write_bytes(b"synthetic overlay")
+            return {"overlay": str(overlay), "otp": str(otp)}
+        if operation == "qemuArguments":
+            return {"argv": [str(runtime_dir / "qemu-system-aarch64.exe"), "-u", "-c", CHILD, self.mode]}
+        if operation == "adbEndpoint":
+            return {"address": "127.0.0.1:5555", "port": 5555, "connected": False}
+        raise AssertionError(operation)
+
     def launch(self, args, **kwargs):
-        self.commands.append(args)
-        child = self.real_popen([sys.executable, "-u", "-c", CHILD, self.mode], **kwargs)
+        child = self.real_popen([sys.executable, *args[1:]], **kwargs)
         self.children.append(child)
         return child
 
@@ -185,7 +137,7 @@ class RuntimeTests(unittest.TestCase):
     def test_start_stop_persist_state_and_never_modify_input(self):
         original = self.image.read_bytes()
         seed = self.root / "otp seed, é.bin"
-        seed.write_bytes(b"a" * runtime.OTP_SIZE)
+        seed.write_bytes(b"a" * OTP_SIZE)
         self.emulator.start(self.image, otp_seed=seed)
         self.assertTrue(self.emulator.running)
         self.assertIsNone(self.emulator.poll())
@@ -196,61 +148,18 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(self.emulator.poll(), 0)
         self.assertFalse(self.emulator.running)
         self.assertIn("graceful QMP quit", self.emulator.log_path.read_text())
-        (vm / "otp.bin").write_bytes(b"b" * runtime.OTP_SIZE)
+        (vm / "otp.bin").write_bytes(b"b" * OTP_SIZE)
         (vm / "emmc.qcow2").write_bytes(b"saved guest writes")
         self.emulator.start(self.image, otp_seed=seed, audio=True)
         self.emulator.stop()
-        self.assertEqual((vm / "otp.bin").read_bytes(), b"b" * runtime.OTP_SIZE)
+        self.assertEqual((vm / "otp.bin").read_bytes(), b"b" * OTP_SIZE)
         self.assertEqual((vm / "emmc.qcow2").read_bytes(), b"saved guest writes")
         self.assertEqual(self.image.read_bytes(), original)
-        self.assertEqual(seed.read_bytes(), b"a" * runtime.OTP_SIZE)
-        self.assertEqual(sum(call[0] == "create" for call in self.tools.calls), 1)
+        self.assertEqual(seed.read_bytes(), b"a" * OTP_SIZE)
 
-    def test_arguments_preserve_spaces_commas_unicode_and_native_limits(self):
-        self.emulator.start(self.image)
-        args = self.commands[0]
-        machine = options(args[args.index("-M") + 1].split(",", 1)[1])
-        self.assertEqual(machine["r5-rom"], str(self.bundle / "bootrom_r5.bin"))
-        self.assertEqual(machine["diagnostic-micom"], "on")
-        self.assertEqual(machine["audio-path"], "off")
-        self.assertEqual(machine["r5-boot-size"], str(runtime.BOOT_AREA_SIZE))
-        self.assertEqual(args[args.index("-display") + 1], "sdl,gl=off,show-cursor=on")
-        self.assertEqual(args[args.index("-qmp") + 1], "stdio")
-        self.assertEqual(args[args.index("-accel") + 1], "tcg,thread=multi,tb-size=512")
-        drive = options(args[args.index("-drive") + 1])
-        self.assertEqual(drive["file"], str(self.vm() / "emmc.qcow2"))
-        self.assertEqual(drive["copy-on-read"], "on")
-        self.assertNotIn("unix:", " ".join(args))
-        self.assertEqual(args.count("-serial"), 6)
-        self.assertNotIn("-audiodev", args)
-        self.assertNotIn("audio-audiodev", machine)
-        self.assertNotIn("microphone-audiodev", machine)
-        self.assertNotIn("gps", machine)
-        self.assertNotIn("usb-adb-chardev", machine)
-        self.assertNotIn("gen5w-adb", " ".join(args))
-        self.assertIn("audio off", self.emulator.log_path.read_text())
-        self.assertIn("diagnostic MICOM peer", self.emulator.log_path.read_text())
-        self.assertIn("host tuning:", self.emulator.log_path.read_text())
+    def test_host_affinity_is_specific_to_the_7950x3d(self):
         self.assertEqual(runtime.host_affinity_mask("AMD Ryzen 9 7950X3D 16-Core Processor", 32), 0xFFFF)
         self.assertIsNone(runtime.host_affinity_mask("AMD Ryzen 9 5950X 16-Core Processor", 32))
-
-    def test_audio_routes_both_pcm_buses_to_output_only_sdl(self):
-        self.emulator.start(self.image, audio=True)
-        args = self.commands[0]
-        machine = options(args[args.index("-M") + 1].split(",", 1)[1])
-        self.assertEqual(machine["audio-path"], "internal")
-        self.assertEqual(machine["audio-inputs"], "3")
-        self.assertEqual(machine["audio-rate"], "44100")
-        self.assertNotIn("microphone-audiodev", machine)
-        self.assertEqual(args.count("-audiodev"), 1)
-        backend, fields = args[args.index("-audiodev") + 1].split(",", 1)
-        self.assertEqual(backend, "sdl")
-        self.assertEqual(options(fields), {"id": machine["audio-audiodev"], "in.voices": "0"})
-        self.assertIn("audio on (SDL output only;", self.emulator.log_path.read_text())
-        paths = (self.bundle / "bootrom_r5.bin", self.vm() / "otp.bin",
-                 self.vm() / "emmc.qcow2", self.emulator.log_path.parent)
-        self.assertEqual(self.emulator._arguments(*paths),
-                         self.emulator._arguments(*paths, audio=False))
 
     def test_audio_start_failure_releases_child_and_preserves_saved_state(self):
         self.emulator.start(self.image)
@@ -272,47 +181,11 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), data)
         self.mode = "ready"
         self.emulator.start(self.image, audio=False)
-        self.assertNotIn("-audiodev", self.commands[-1])
         self.assertTrue(self.emulator.running)
 
-    def test_ev6_profile_is_opt_in_and_preserves_audio_and_saved_state(self):
-        self.emulator.start(self.image, audio=True)
-        self.emulator.stop()
-        vm = self.vm()
-        saved = {path: path.read_bytes() for path in
-                 (self.image, vm / "otp.bin", vm / "emmc.qcow2", vm / "base.json")}
-        profiles = ("gen5w-tcc803x-micom-bsp-test.vehicle-code=204",
-                    "gen5w-tcc803x-micom-bsp-test.country-code=1")
-        for profile in profiles:
-            self.assertNotIn(profile, self.commands[0])
-        self.assertIn("default (vehicle code unchanged)", self.emulator.log_path.read_text())
-        self.emulator.start(self.image, audio=True, ev6=True)
-        args = self.commands[-1]
-        for profile in profiles:
-            self.assertEqual(args.count(profile), 1)
-            self.assertEqual(args[args.index(profile) - 1], "-global")
-        profile_indices = {index for profile in profiles
-                           for index in (args.index(profile) - 1, args.index(profile))}
-        self.assertEqual([arg for index, arg in enumerate(args)
-                          if index not in profile_indices and not arg.startswith("file,id=uart")],
-                         [arg for arg in self.commands[0] if not arg.startswith("file,id=uart")])
-        self.assertIn("Kia EV6 (vehicle code 204 / 0xcc)", self.emulator.log_path.read_text())
-        self.assertIn("firmware model selection is not confirmed", self.emulator.log_path.read_text())
-        self.emulator.stop()
-        for path, data in saved.items():
-            self.assertEqual(path.read_bytes(), data)
-
-    def test_gps_and_adb_are_opt_in_and_keep_host_network_disabled(self):
+    def test_gps_and_adb_status_and_local_validation(self):
         self.emulator.start(self.image, gps=True, gps_latitude=51.5074,
                             gps_longitude=-0.1278, adb=True)
-        args = self.commands[-1]
-        machine = options(args[args.index("-M") + 1].split(",", 1)[1])
-        self.assertEqual(machine["gps"], "on")
-        self.assertEqual(machine["gps-latitude"], "51.5074")
-        self.assertEqual(machine["gps-longitude"], "-0.1278")
-        self.assertEqual(machine["usb-adb-chardev"], "gen5w-adb")
-        self.assertEqual(args[args.index("-nic") + 1], "none")
-        self.assertIn("socket,id=gen5w-adb,host=127.0.0.1,port=0,server=on,wait=off,nodelay=on", args)
         self.assertEqual(self.emulator.adb_endpoint, "127.0.0.1:5555")
         log = self.emulator.log_path.read_text()
         self.assertIn("HIPPO GPS on UART3 at 51.5074, -0.1278", log)
@@ -323,10 +196,20 @@ class RuntimeTests(unittest.TestCase):
         self.assertIsNone(self.emulator.adb_endpoint)
         with self.assertRaisesRegex(RuntimeError, "GPS latitude"):
             self.emulator.start(self.image, gps=True, gps_latitude=91)
-        self.assertEqual(runtime.adb_endpoint_from_filename(
-            "disconnected:tcp:127.0.0.1:5555,server=on"), "127.0.0.1:5555")
-        self.assertEqual(runtime.adb_endpoint_from_filename(
-            "tcp:127.0.0.1:5555,server=on <-> 127.0.0.1:1234"), "127.0.0.1:5555")
+        self.assertFalse(self.emulator.running)
+
+    def test_unavailable_or_invalid_adb_listener_fails_startup(self):
+        self.mode = "adb-unavailable"
+        with self.assertRaisesRegex(RuntimeError, "without the USB ADB listener"):
+            self.emulator.start(self.image, adb=True)
+        self.mode = "ready"
+        self.core_errors["adbEndpoint"] = "Invalid local USB ADB listener."
+        with self.assertRaisesRegex(RuntimeError, "Invalid local USB ADB listener"):
+            self.emulator.start(self.image, adb=True)
+        self.assertIsNone(self.emulator.adb_endpoint)
+        self.assertIsNone(self.emulator._lock_file)
+        self.assertFalse(self.emulator.running)
+        self.assertEqual([child.returncode for child in self.children], [0, 0])
 
     def test_vehicle_values_are_validated_and_sent_after_start(self):
         with self.assertRaisesRegex(RuntimeError, "Battery SOC"):
@@ -488,34 +371,6 @@ class RuntimeTests(unittest.TestCase):
                 self.assertEqual(self.children[-1].returncode, 0)
                 self.assertIsNone(self.emulator._lock_file)
 
-    def test_raw_materializes_all_bounded_mirrors(self):
-        self.emulator.start(self.image)
-        copies = [c for c in self.tools.calls if c[0] == "convert" and options(c[5])["file.driver"] == "qcow2"]
-        self.assertEqual([(int(options(c[3])["offset"]), int(options(c[5])["offset"]), int(options(c[3])["size"]))
-                          for c in copies], runtime._mirrors(bytes(17_408), runtime.MIN_IMAGE_SIZE))
-
-    def test_qcow_gpt_mirrors_skip_only_present_destination(self):
-        self.tools.info["format"] = "qcow2"
-        self.tools.table = gpt_table()
-        regions = runtime._mirrors(self.tools.table, runtime.MIN_IMAGE_SIZE)
-        self.tools.entries = [{"start": regions[2][1], "length": 512, "data": True}]
-        self.emulator.start(self.image)
-        copies = [c for c in self.tools.calls if c[0] == "convert" and options(c[5])["file.driver"] == "qcow2"]
-        self.assertEqual([int(options(c[5])["offset"]) for c in copies], [r[1] for i, r in enumerate(regions) if i != 2])
-        self.assertEqual(sum(c[0] == "map" for c in self.tools.calls), 1)
-
-    def test_invalid_or_incomplete_gpt_uses_swift_fallback(self):
-        fallback = runtime._mirrors(b"", runtime.MIN_IMAGE_SIZE)
-        table = gpt_table()
-        self.assertEqual(runtime._mirrors(table, runtime.MIN_IMAGE_SIZE)[1],
-                         (2 * runtime.BOOT_AREA_SIZE + 100 * 512,
-                          2 * runtime.BOOT_AREA_SIZE + 200 * 512, 20 * 512))
-        struct.pack_into("<Q", table, 1024 + 40, 99)
-        self.assertEqual(runtime._mirrors(table, runtime.MIN_IMAGE_SIZE), fallback)
-        table = gpt_table()
-        table[1024:1040] = bytes(16)
-        self.assertEqual(runtime._mirrors(table, runtime.MIN_IMAGE_SIZE), fallback)
-
     def test_duplicate_start_leaves_owned_child_alive(self):
         self.emulator.start(self.image)
         with self.assertRaisesRegex(RuntimeError, "already running"):
@@ -540,66 +395,164 @@ class RuntimeTests(unittest.TestCase):
         self.emulator.stop()
         self.assertEqual(probe()[0], 0)
 
-    def test_failure_preserves_details_and_cleans_partial_overlay(self):
-        self.tools.fail_copy = True
+    def test_prepare_failure_reports_details_and_allows_retry(self):
+        self.core_errors["prepareStorage"] = "synthetic mirror write failure"
         with self.assertRaisesRegex(RuntimeError, "synthetic mirror write failure") as error:
             self.emulator.start(self.image)
         self.assertIn(str(self.emulator.log_path), str(error.exception))
-        self.assertFalse((self.vm() / "emmc.qcow2").exists())
-        self.assertEqual(list(self.vm().glob(".prepare-*")), [])
+        self.assertIn("synthetic mirror write failure", self.emulator.log_path.read_text())
         self.assertIsNone(self.emulator._lock_file)
         self.assertEqual(self.children, [])
-        self.tools.fail_copy = False
+        del self.core_errors["prepareStorage"]
         self.emulator.start(self.image)
         self.assertTrue(self.emulator.running)
 
-    def test_changed_base_or_incompatible_overlay_not_reset(self):
+    def test_prepare_failure_after_publishing_keeps_vm_reusable(self):
+        def interrupted(runtime_dir, operation, **fields):
+            result = self.call_core(runtime_dir, operation, **fields)
+            if operation == "prepareStorage":
+                raise RuntimeError("Storage helper exited without a result.")
+            return result
+
+        with mock.patch.object(runtime, "request", side_effect=interrupted):
+            with self.assertRaisesRegex(RuntimeError, "exited without a result"):
+                self.emulator.start(self.image)
+        self.assertFalse(self.emulator.running)
+        vm = self.vm()
+        saved = {path: path.read_bytes() for path in
+                 (vm / "base.json", vm / "emmc.qcow2", vm / "otp.bin")}
+        self.emulator.start(self.image)
+        self.emulator.stop()
+        for path, data in saved.items():
+            self.assertEqual(path.read_bytes(), data)
+
+    def test_malformed_core_results_release_vm_for_another_launcher(self):
         self.emulator.start(self.image)
         self.emulator.stop()
         vm = self.vm()
-        overlay = (vm / "emmc.qcow2").read_bytes()
-        self.tools.overlay_info["full-backing-filename"] = str(self.root / "wrong.raw")
-        with self.assertRaisesRegex(RuntimeError, "does not match"):
+        (vm / "emmc.qcow2").write_bytes(b"saved guest writes")
+        saved = {path: path.read_bytes() for path in
+                 (vm / "base.json", vm / "emmc.qcow2", vm / "otp.bin")}
+        storage = {"overlay": str(vm / "emmc.qcow2"), "otp": str(vm / "otp.bin")}
+        qemu = str(self.bundle / "qemu-system-aarch64.exe")
+        cases = (
+            ("prepareStorage", {}),
+            ("prepareStorage", dict(storage, overlay=str(self.root / "emmc.qcow2"))),
+            ("prepareStorage", dict(storage, otp=None)),
+            ("prepareStorage", dict(storage, otp=str(self.root / "otp.bin"))),
+            ("qemuArguments", {}),
+            ("qemuArguments", {"argv": qemu}),
+            ("qemuArguments", {"argv": []}),
+            ("qemuArguments", {"argv": [qemu, 42]}),
+            ("qemuArguments", {"argv": [qemu, "bad\0argument"]}),
+            ("qemuArguments", {"argv": [str(self.root / "qemu-system-aarch64.exe")]}),
+            ("adbEndpoint", {}),
+            ("adbEndpoint", {"address": 5555}),
+            ("adbEndpoint", {"address": ""}),
+            ("adbEndpoint", {"address": "192.0.2.1:5555"}),
+            ("adbEndpoint", {"address": "127.0.0.1:0"}),
+            ("adbEndpoint", {"address": "127.0.0.1:65536"}),
+        )
+        for operation, reply in cases:
+            def malformed(runtime_dir, requested, **fields):
+                result = self.call_core(runtime_dir, requested, **fields)
+                return reply if requested == operation else result
+
+            with self.subTest(operation=operation, reply=reply):
+                before = len(self.children)
+                with mock.patch.object(runtime, "request", side_effect=malformed):
+                    with self.assertRaisesRegex(RuntimeError, "invalid .* response"):
+                        self.emulator.start(self.image, adb=True)
+                self.assertFalse(self.emulator.running)
+                self.assertIsNone(self.emulator._log)
+                if operation == "adbEndpoint":
+                    self.assertEqual([child.returncode for child in self.children[before:]], [0])
+                else:
+                    self.assertEqual(len(self.children), before)
+
+        other = runtime.Emulator(self.bundle, self.emulator.state_dir)
+        self.addCleanup(other.stop)
+        other.start(self.image, adb=True)
+        self.assertEqual(other.adb_endpoint, "127.0.0.1:5555")
+        other.stop()
+        for path, data in saved.items():
+            self.assertEqual(path.read_bytes(), data)
+
+    def test_changed_base_or_rejected_storage_is_not_reset(self):
+        self.emulator.start(self.image)
+        self.emulator.stop()
+        vm = self.vm()
+        saved = {path: path.read_bytes() for path in
+                 (vm / "base.json", vm / "emmc.qcow2", vm / "otp.bin")}
+        self.core_errors["prepareStorage"] = "The existing overlay is not an overlay of the selected image."
+        with self.assertRaisesRegex(RuntimeError, "existing overlay"):
             self.emulator.start(self.image)
-        self.assertEqual((vm / "emmc.qcow2").read_bytes(), overlay)
-        self.tools.overlay_info.clear()
+        del self.core_errors["prepareStorage"]
         self.image.write_bytes(b"different base content")
         with self.assertRaisesRegex(RuntimeError, "base image has changed"):
             self.emulator.start(self.image)
-        self.assertEqual((vm / "emmc.qcow2").read_bytes(), overlay)
+        self.assertEqual(len(self.children), 1)
+        for path, data in saved.items():
+            self.assertEqual(path.read_bytes(), data)
 
     def test_missing_otp_is_not_silently_reset(self):
         self.emulator.start(self.image)
         self.emulator.stop()
-        (self.vm() / "otp.bin").unlink()
+        otp = self.vm() / "otp.bin"
+        otp.unlink()
+        self.core_errors["prepareStorage"] = "Existing VM is missing its OTP state; it will not be reset."
         with self.assertRaisesRegex(RuntimeError, "missing its OTP"):
             self.emulator.start(self.image)
-        self.assertFalse((self.vm() / "otp.bin").exists())
+        self.assertFalse(otp.exists())
+        self.assertEqual(len(self.children), 1)
 
-    def test_bad_seed_has_no_overlay_side_effect(self):
-        seed = self.root / "short.bin"
-        seed.write_bytes(b"invalid")
-        with self.assertRaisesRegex(RuntimeError, "64 KiB"):
-            self.emulator.start(self.image, otp_seed=seed)
+    def test_base_changed_during_preparation_is_not_launched(self):
+        def changed_base(runtime_dir, operation, **fields):
+            result = self.call_core(runtime_dir, operation, **fields)
+            if operation == "prepareStorage":
+                self.image.write_bytes(b"replacement base")
+            return result
+
+        with mock.patch.object(runtime, "request", side_effect=changed_base):
+            with self.assertRaisesRegex(RuntimeError, "base image changed while preparing"):
+                self.emulator.start(self.image)
+        self.assertEqual(self.children, [])
+        self.assertIsNone(self.emulator._lock_file)
+        self.assertTrue((self.vm() / "emmc.qcow2").exists())
+
+    def test_existing_storage_without_base_identity_is_not_adopted(self):
+        self.emulator.start(self.image)
+        self.emulator.stop()
+        vm = self.vm()
+        (vm / "base.json").unlink()
+        with self.assertRaisesRegex(RuntimeError, "Existing VM state has no base identity"):
+            self.emulator.start(self.image)
+        self.assertEqual((vm / "emmc.qcow2").read_bytes(), b"synthetic overlay")
+        self.assertFalse((vm / "base.json").exists())
+        self.assertEqual(len(self.children), 1)
+
+    def test_invalid_image_does_not_claim_vm_state(self):
+        self.core_errors["inspectImage"] = "An update ZIP is not a combined eMMC image."
+        with self.assertRaisesRegex(RuntimeError, "update ZIP"):
+            self.emulator.start(self.image)
+        self.assertIsNone(self.emulator._lock_file)
+        self.assertEqual(self.children, [])
+        self.assertFalse((self.vm() / "base.json").exists())
         self.assertFalse((self.vm() / "emmc.qcow2").exists())
         self.assertFalse((self.vm() / "otp.bin").exists())
 
-    def test_rejects_split_backed_external_and_other_formats(self):
-        for change in ({"virtual-size": runtime.MIN_IMAGE_SIZE - 1}, {"format": "vmdk"},
-                       {"backing-filename": "other.raw"}, {"full-backing-filename": "other.raw"},
-                       {"data-file": True}, {"format-specific": {"data": {"data-file": "other.raw"}}}):
-            with self.subTest(change=change):
-                self.tools.info = {"format": "raw", "virtual-size": runtime.MIN_IMAGE_SIZE, **change}
-                with self.assertRaises(RuntimeError):
-                    self.emulator.start(self.image)
-                self.assertIsNone(self.emulator._lock_file)
+    def test_rejected_seed_leaves_disk_and_otp_unpublished(self):
+        seed = self.root / "short.bin"
+        seed.write_bytes(b"invalid")
+        self.core_errors["prepareStorage"] = "Expected a 65536-byte regular file."
+        with self.assertRaisesRegex(RuntimeError, "65536-byte"):
+            self.emulator.start(self.image, otp_seed=seed)
+        self.assertFalse((self.vm() / "emmc.qcow2").exists())
+        self.assertFalse((self.vm() / "otp.bin").exists())
+        self.assertEqual(seed.read_bytes(), b"invalid")
         self.assertEqual(self.children, [])
-        self.assertFalse(any(c[0] == "create" for c in self.tools.calls))
 
-    def test_zip_missing_rom_and_missing_binaries_are_friendly(self):
-        self.image.write_bytes(b"PK\x03\x04zip")
-        with self.assertRaisesRegex(RuntimeError, "update ZIP"):
-            self.emulator.start(self.image)
+    def test_missing_rom_and_missing_binaries_are_friendly(self):
         (self.bundle / "bootrom_r5.bin").unlink()
         with self.assertRaisesRegex(RuntimeError, "Boot ROM"):
             self.emulator.start(self.image)
@@ -678,18 +631,18 @@ class RuntimeTests(unittest.TestCase):
     def test_stop_during_start_serializes_and_poll_does_not_wait(self):
         entered, release = threading.Event(), threading.Event()
         errors = queue.Queue()
-        prepare = self.emulator._prepare
-        def delayed(*args):
-            entered.set()
-            if not release.wait(timeout=3):
-                raise RuntimeError("test did not release preparation")
-            return prepare(*args)
+        def delayed(runtime_dir, operation, **fields):
+            if operation == "prepareStorage":
+                entered.set()
+                if not release.wait(timeout=3):
+                    raise RuntimeError("test did not release preparation")
+            return self.call_core(runtime_dir, operation, **fields)
         def start():
             try:
                 self.emulator.start(self.image)
             except Exception as exc:
                 errors.put(exc)
-        with mock.patch.object(self.emulator, "_prepare", side_effect=delayed):
+        with mock.patch.object(runtime, "request", side_effect=delayed):
             starter = threading.Thread(target=start)
             stopper = threading.Thread(target=self.emulator.stop)
             starter.start()
@@ -710,14 +663,6 @@ class RuntimeTests(unittest.TestCase):
         self.assertFalse(self.emulator.running)
         self.assertEqual(self.children[-1].returncode, 0)
         self.assertIsNone(self.emulator._lock_file)
-
-    def test_tool_errors_preserve_stderr_and_missing_dll_context(self):
-        with mock.patch.object(runtime.subprocess, "run", return_value=subprocess.CompletedProcess([], 2, b"", b"bad image details")):
-            with self.assertRaisesRegex(RuntimeError, "bad image details"):
-                runtime.Emulator._tool(self.emulator, "qemu-img.exe", "info", str(self.image))
-        with mock.patch.object(runtime.subprocess, "run", side_effect=OSError("missing DLL")):
-            with self.assertRaisesRegex(RuntimeError, "bundled DLLs"):
-                runtime.Emulator._tool(self.emulator, "qemu-img.exe", "info", str(self.image))
 
 
 if __name__ == "__main__":

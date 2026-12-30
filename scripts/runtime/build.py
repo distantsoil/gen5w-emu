@@ -30,8 +30,8 @@ from apply_uart_tx_watch import apply as apply_uart_tx_watch
 from apply_uart_tx_fifo import apply as apply_uart_tx_fifo
 from apply_dwc2_gadget import apply as apply_dwc2_gadget
 from apply_coreaudio_input import apply as apply_coreaudio_input
-from apply_folder_usb import apply as apply_folder_usb
 from windows import configure_command, executable_targets, meson_command, prepare_source
+from apply_folder_usb import apply as apply_folder_usb
 
 REPO = Path(__file__).resolve().parents[2]
 parser = argparse.ArgumentParser(description=__doc__)
@@ -54,9 +54,6 @@ if json.loads((root / 'pin.json').read_text())['archive_sha256'] != 'e0517349b50
 if shutil.disk_usage(root).free < 8 * 1024**3:
     raise RuntimeError('8 GiB reserve required')
 owned = REPO / 'runtime/qemu/hw/arm/gen5w-tcc803x.c'
-if sys.platform == 'win32':
-    subprocess.run([sys.executable, str(REPO / 'scripts/runtime/compile_vulkan_shaders.py'),
-                    str(owned.parent / 'gen5w-gpu-vulkan-spirv.h')], check=True)
 for source in sorted(owned.parent.glob('gen5w-*')):
     if source.is_file():
         shutil.copyfile(source, src / 'hw/arm' / source.name)
@@ -217,10 +214,6 @@ arm_ss.add(when: 'CONFIG_GEN5W_TCC803X', if_true: camera_sources + camera_deps)
 if camera_entry not in meson.read_text():
     with meson.open('a') as f:
         f.write(camera_entry)
-vulkan_entry = "if host_os == 'windows'\n  arm_ss.add(when: 'CONFIG_GEN5W_TCC803X', if_true: files('gen5w-gpu-vulkan.c'))\nendif\n"
-if vulkan_entry not in meson.read_text():
-    with meson.open('a') as f:
-        f.write(vulkan_entry)
 arbiter_line = "arm_ss.add(when: 'CONFIG_GEN5W_TCC803X', if_true: files('gen5w-rdma-arbiter.c'))\n"
 if arbiter_line not in meson.read_text():
     with meson.open('a') as f:

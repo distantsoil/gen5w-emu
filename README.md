@@ -29,7 +29,7 @@ process.
 | --- | --- |
 | macOS | To run: Apple Silicon, macOS 13 or later. To build: Swift/Xcode command-line tools, Rust 1.91 or later. |
 | Linux | To run: AArch64 or x86-64. To build: Swift 6.2 or later, Rust 1.91 or later. |
-| Windows | x86-64 Windows 10 (1903+) or Windows 11, Python 3.11 or later with Tcl/Tk, and the custom Windows QEMU runtime. See the [Windows guide](supervisor/windows/README.md) for build dependencies. |
+| Windows | To run the portable preview: x86-64 Windows 10 (1903+) or Windows 11. No separate Python, Swift, or WSL installation. See the [Windows guide](supervisor/windows/README.md#build-from-source-on-windows) for developer requirements. |
 
 Firmware, update packages, encryption keys, and proprietary OEM R5 boot ROMs are
 not included. The default Rust boot stub supports ordinary non-secure images;
@@ -80,11 +80,13 @@ and export its binaries. Do not use that file on Linux. Unless you have reasons 
 
 ## Build and run on Windows
 
-Follow the [Windows guide](supervisor/windows/README.md) to build the native
-runtime, then double-click `supervisor\windows\Gen5W.cmd`. No WSL or Swift
-installation is needed. The runtime uses Vulkan compute rendering with a CPU
-fallback. Bring your own authorized firmware and any required firmware-specific
-inputs; they are not bundled.
+Windows support is an unshipped preview. To try a locally built package,
+extract the entire `Gen5W-windows-x64.zip`, then double-click
+`Gen5W/Gen5W.exe` in the extracted folder. Keep the files together. No separate
+Python, Swift, or WSL installation is needed to run the ZIP. Developers can
+follow the [Windows build and packaging instructions](supervisor/windows/README.md#build-from-source-on-windows).
+Bring your own authorized firmware and any required firmware-specific inputs;
+they are not bundled.
 
 For a fresh Nudl download, choose **Build from update folder** and select the
 folder containing the downloaded files, such as `EV6`. Supply the authorized

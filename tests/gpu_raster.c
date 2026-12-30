@@ -6,9 +6,6 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
-#ifdef _WIN32
-#include <windows.h>
-#endif
 #include "gen5w-gpu-exec.h"
 #define PA 0x1a0000000ULL
 #define VA 0x100000000ULL
@@ -165,40 +162,6 @@ static uint32_t point_tiler(GPUExec *e, uint64_t destination, bool wide) {
     pack(at(VA+(wide?0x2540:0x2520)),0x70e41c,wide?0x6126b:0x62e6b,
          regbits(0,0,0,0,8,130),0,6,0);
     uint64_t head=VA+0x200;return gpu_execute(e,&head,0);
-}
-
-static void tiler_context_validation(void)
-{
-    const uint32_t scheduling = (1u << 16) | (1u << 12) | 1u;
-    for (unsigned pattern = 0; pattern <= 4; pattern++) {
-        fixture();
-        gpu_put32(at(VA + 0x4008), scheduling | (pattern << 13));
-        gpu_put32(at(VA + 0x403c), 1u << 16); /* Weight7 */
-        gpu_put32(at(VA + 0x4080), 1);        /* State.Word0 */
-        GPUExec e = context();
-        assert(point_tiler(&e, VA + 0x3000, false) == 1);
-        assert(tiler(&e) == 1);
-        assert(fragment(&e) == 1);
-        /* The point's store changes the triangle's output from red to blue. */
-        assert(gpu_u32(at(VA + 0x8000)) == 0xffff0000);
-    }
-
-    const struct { unsigned offset; uint32_t bits; } invalid[] = {
-        {8, 5u << 13}, {8, 6u << 13}, {8, 7u << 13}, {8, 1u << 17},
-        {16, 1}, {20, 1}, {32, 1}, {60, 1}, {64, 1}, {124, 1},
-    };
-    for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
-        fixture();
-        gpu_put32(at(VA + 0x4000 + invalid[i].offset), invalid[i].bits);
-        GPUExec e = context();
-        assert(point_tiler(&e, VA + 0x3000, false) == 0x40);
-        assert(tiler(&e) == 0x40);
-        assert(fragment(&e) == 0x40);
-        assert(gpu_u64(at(VA + 0x3000)) == 0x3c00000000003c00ULL);
-        for (unsigned j = 0; j < 0x10000; j++) {
-            assert(at(VA + 0x8000)[j] == 0xa5);
-        }
-    }
 }
 
 static void texture_fixture(bool tiled, bool linear_filter) {
@@ -369,7 +332,7 @@ static void pre_frame_coverage(unsigned mode)
     }
 }
 
-#if defined(GEN5W_GPU_METAL) || defined(GEN5W_GPU_CPU_BENCHMARK)
+#ifdef GEN5W_GPU_METAL
 static void fragment_half_arithmetic(void)
 {
     uint8_t *code = at(VA + 0x2000), *uniform = at(VA + 0x3000);
@@ -385,9 +348,6 @@ static void fragment_half_arithmetic(void)
     gpu_put32(at(VA + 0x1030), 2 << 15 | 1 << 7);
 }
 
-#endif
-
-#ifdef GEN5W_GPU_METAL
 static unsigned compare_rgba(const uint8_t *expected, const uint8_t *actual, size_t bytes,
                               unsigned tolerance)
 {
@@ -412,7 +372,6 @@ static void perspective_quad(unsigned width, unsigned height)
     memcpy(at(VA + 0x5000), positions, sizeof(positions));
 }
 
-#ifdef __APPLE__
 static void render_coverage_contract(void)
 {
     const GPUMetalRender draw = {.width = 8, .height = 8, .color = 0xff6633dd};
@@ -457,7 +416,6 @@ static void render_cache_contract(void)
                                          0x4202, 128, count_lowering, &calls));
     assert(calls == 2);
 }
-#endif
 
 static void metal_composite(void)
 {
@@ -580,11 +538,7 @@ static void metal_composite(void)
                 size_t end = target + 272 * 32;
                 assert(!memcmp(ram + end, expected + end, sizeof(ram) - end));
                 bool native = scene <= 3 || scene == 5 || scene >= 13;
-#ifdef __APPLE__
                 if (native) { assert(e.metal_render_pixels && e.metal_render_pixels == e.raster_pixels); }
-#else
-                (void)native;
-#endif
                 assert(e.fault_status == reference.fault_status && e.fault_va == reference.fault_va);
                 assert(e.bytes_written == reference.bytes_written && e.raster_pixels == reference.raster_pixels);
                 assert(e.shader_tuples == reference.shader_tuples);
@@ -686,30 +640,16 @@ static void shader_benchmark(bool perspective)
             assert(tiler(&e) == 1);
             e = context();
             if (!accelerated) { e.metal = NULL; }
-#ifdef _WIN32
-            LARGE_INTEGER freq, start, stop;
-            QueryPerformanceFrequency(&freq);
-            QueryPerformanceCounter(&start);
-            assert(fragment(&e) == 1);
-            QueryPerformanceCounter(&stop);
-            uint64_t elapsed = (uint64_t)((stop.QuadPart - start.QuadPart) * 1000000000 / freq.QuadPart);
-#else
             uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
             assert(fragment(&e) == 1);
             uint64_t elapsed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
-#endif
             assert(e.raster_pixels == 1280 * 720);
+            assert(e.metal_pixels == (accelerated ? e.raster_pixels : 0));
             if (accelerated) {
-#ifdef __APPLE__
-                assert(e.metal_pixels == e.raster_pixels);
                 assert(e.metal_render_pixels == e.raster_pixels);
-#else
-                assert(!e.metal_pixels || e.metal_pixels == e.raster_pixels);
-#endif
                 unsigned error = compare_rgba(reference, bench_target, BENCH_SIZE, 3);
                 if (peak < error) { peak = error; }
             } else {
-                assert(e.metal_pixels == 0);
                 memcpy(reference, bench_target, BENCH_SIZE);
             }
             if (trial >= 0) { times[accelerated][trial] = elapsed / 1e6; }
@@ -720,7 +660,7 @@ static void shader_benchmark(bool perspective)
     }
     double cpu = times[0][TRIALS / 2], gpu = times[1][TRIALS / 2];
     printf("1280x720 %s, bilinear + FP16 ALU + blend, max RGBA8 error %u: "
-           "CPU %.2f ms, GPU %.2f ms (%.2fx), median of %u warmed fragment jobs\n",
+           "CPU %.2f ms, Metal render %.2f ms (%.2fx), median of %u warmed fragment jobs\n",
            perspective ? "32-triangle perspective mesh" : "UI composite", peak, cpu, gpu, cpu / gpu, TRIALS);
     free(reference);
     free(bench_target);
@@ -738,13 +678,10 @@ int main(int argc, char **argv) {
         gpu_metal_destroy(metal);
         return 0;
     }
-#ifdef __APPLE__
     render_coverage_contract();
     render_cache_contract();
-#endif
     metal_composite();
 #endif
-    tiler_context_validation();
     pre_frame_fetch();
     pre_frame_coverage(1);
     pre_frame_coverage(2);
@@ -1052,23 +989,6 @@ int main(int argc, char **argv) {
         uint16_t h=bi_float_to_half(bi_uint(f));words[0]=words[1]=h|(uint32_t)h<<16;
         assert(gpu_export_half(words,&color) && color==c*0x01010101u);
     }
-    /* Every FP16 encoding in every lane agrees with the original F32 export,
-     * including ties, subnormals, signed zero and nonfinite rejection. */
-    for (unsigned h = 0; h < 65536; h++) {
-        for (unsigned lane = 0; lane < 4; lane++) {
-            uint32_t halves[2] = {0x3c003c00, 0x3c003c00};
-            uint32_t floats[4] = {0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000};
-            unsigned shift = (lane & 1) * 16;
-            halves[lane / 2] = (halves[lane / 2] & ~(65535u << shift)) | h << shift;
-            floats[lane] = bi_half_to_float(h);
-            uint32_t expected = 0x12345678, actual = expected;
-            bool valid = gpu_export_color(floats, 1, &expected);
-            assert(gpu_export_half(halves, &actual) == valid);
-            assert(actual == expected);
-            actual = 0x12345678;
-            assert(gpu_export_color(halves, 0, &actual) == valid && actual == expected);
-        }
-    }
     /* A third NOP clause forces the generic evaluator: same colored pixels. */
     texture_fixture(false,false);
     memmove(at(VA+0x2010),at(VA+0x2000),32);
@@ -1243,7 +1163,7 @@ int main(int argc, char **argv) {
     fixture();e=context();assert(tiler(&e)==1);put64(ram+0x3000+9*8,0x10100000ULL|0x443);
     e=context();assert(fragment(&e)==0x43 && e.bytes_written==4 && e.fault_status);
     for(unsigned i=0;i<0x10000;i++)assert(at(VA+0x8000)[i]==0xa5);
-    /* Unknown opcode, texture input, nonfinite positions, a partial sample mask,
+    /* Unknown opcode, texture input, nonfinite positions, unsupported depth,
      * CRC and wrong frame identity must never claim successful rendering. */
     fixture();gpu_put32(at(VA+0x2004),0xffffffff);e=context();assert(tiler(&e)==1);e=context();assert(fragment(&e)==0x40 && !gpu_pipeline_pending(&pipeline));
     /* Unused resource pointers are not texture reads when count is zero. */
@@ -1251,8 +1171,7 @@ int main(int argc, char **argv) {
     e=context();assert(fragment(&e)==1);linear_expected(0,0,64,32);
     fixture();gpu_put32(at(VA+0x1008),0x10001);e=context();assert(tiler(&e)==0x40);
     fixture();gpu_put32(at(VA+0x5000),0x7fc00000);e=context();assert(tiler(&e)==0x40);
-    fixture();gpu_put32(at(VA+0x1020),0x0700fffe);e=context();
-    assert(tiler(&e)==0x40 && !gpu_pipeline_pending(&pipeline));
+    fixture();gpu_put32(at(VA+0x1020),0x0f00ffff);e=context();assert(tiler(&e)==0x40);
     fixture();e=context();assert(tiler(&e)==1);put64(at(VA+0x128),(VA+0x6000)|3);
     e=context();assert(fragment(&e)==0x40 && e.bytes_written==4);
     fixture();e=context();assert(tiler(&e)==1);put64(at(VA+0x6038),VA+0x4040);

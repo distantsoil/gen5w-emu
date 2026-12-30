@@ -1,4 +1,4 @@
-"""Check the native Windows GPU model with a synthetic scene and no guest firmware.
+"""Check the native Windows GPU model with synthetic scenes and no guest firmware.
 
 Run from the repository root: python tests/qemu/test_windows_gpu.py [QEMU_EXE]
 """
@@ -9,10 +9,11 @@ import struct
 import sys
 import tempfile
 
-# The NAV fixture uses package imports when this file is run as a script.
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+# The NAV fixture uses package imports; the GPU fixtures use sibling imports.
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE), str(HERE.parents[1])]
 
-from test_gpu_execution import raster_scene
+from test_gpu_execution import raster_scene, texture_scene
 from tests.qemu.test_windows_nav import instance
 
 
@@ -63,21 +64,32 @@ def check_gpu(vm):
         write(GPU + offset, value)
     write(0x17301114, 1)  # Enable the GPU job IRQ at the GIC.
 
-    for offset, data in raster_scene(va, width, height, output, padding).items():
-        put(scene_ram + offset, data)
-    untouched = b"\xa5" * stride
-    red = struct.pack("<I", 0xff0000ff) * width + b"\xa5" * padding
-    for pattern, status in ((0, 0), (5, JOB_CONFIG_FAULT), (4, 0)):
-        # Sample pattern is bits 13–15 of tiler context word 2.
-        write(scene_ram + 0x4008, pattern << 13)
-        vm.call(f"memset {destination:#x} {height * stride:#x} 0xa5")
-        submit(pattern, 1, va, status)
-        submit(pattern, 0, va + 0x100, status)
-        expected = untouched if status else red
-        for row in range(height):
-            reply = vm.call(f"read {destination + row * stride:#x} {stride:#x}")
-            actual = bytes.fromhex(reply.split()[1][2:])
-            assert actual == expected, ("destination row or padding", pattern, row)
+    def check_scene(scene, cases):
+        for offset, data in scene.items():
+            put(scene_ram + offset, data)
+        for pattern, status, rows in cases:
+            # Sample pattern is bits 13–15 of tiler context word 2.
+            write(scene_ram + 0x4008, pattern << 13)
+            vm.call(f"memset {destination:#x} {height * stride:#x} 0xa5")
+            submit(pattern, 1, va, status)
+            submit(pattern, 0, va + 0x100, status)
+            for row, expected in enumerate(rows):
+                reply = vm.call(f"read {destination + row * stride:#x} {stride:#x}")
+                actual = bytes.fromhex(reply.split()[1][2:])
+                assert actual == expected, ("destination row or padding", pattern, row)
+
+    pad = b"\xa5" * padding
+    untouched = [b"\xa5" * stride] * height
+    red = [struct.pack("<I", 0xff0000ff) * width + pad] * height
+    check_scene(raster_scene(va, width, height, output, padding),
+                ((0, 0, red), (5, JOB_CONFIG_FAULT, untouched), (4, 0, red)))
+
+    # The textured draw is eligible for Vulkan, unlike the small solid scene.
+    colors = [struct.pack("<I", color) for color in (0xff0000ff, 0xff00ff00, 0xffff0000, 0xffffffff)]
+    top = colors[0] * (width // 2) + colors[1] * (width // 2) + pad
+    bottom = colors[2] * (width // 2) + colors[3] * (width // 2) + pad
+    textured = [top] * (height // 2) + [bottom] * (height // 2)
+    check_scene(texture_scene(va, width, height, output, padding), ((0, 0, textured),))
 
 
 def main():
@@ -96,7 +108,7 @@ def main():
         # Diagnostic PSCI configures the GIC for non-secure qtest accesses.
         with instance(qemu, root, "gpu", micom=False) as vm:
             check_gpu(vm)
-    print("Windows GPU: 64x32 pixels, stride padding, job IRQs and sample patterns passed.")
+    print("Windows GPU: solid and textured 64x32 pixels, stride padding, job IRQs and sample patterns passed.")
 
 
 if __name__ == "__main__":

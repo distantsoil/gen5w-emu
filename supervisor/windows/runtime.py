@@ -9,35 +9,20 @@ import os
 from pathlib import Path
 import platform
 import queue
-import struct
+import re
 import subprocess
 import tempfile
 import threading
 import time
 import uuid
 
+from supervisor.windows.core import request
 
-BOOT_AREA_SIZE = 33_030_144
-MIN_IMAGE_SIZE = 2 * BOOT_AREA_SIZE + 25_676_497_920
-OTP_SIZE = 65_536
+
+_QEMU = "qemu-system-aarch64.exe"
 QMP_TIMEOUT = 15
 STOP_TIMEOUT = 8
 REAP_TIMEOUT = 1
-TOOL_TIMEOUT = 120
-
-
-def _option(value: Path | str) -> str:
-    return str(value).replace(",", ",,")
-
-
-def _image_options(path: Path, format: str, offset: int, count: int) -> str:
-    return (f"driver=raw,offset={offset},size={count},file.driver={format},"
-            f"file.file.driver=file,file.file.filename={_option(path)}")
-
-
-def _external_data(info: dict) -> bool:
-    return bool(info.get("data-file") or
-                info.get("format-specific", {}).get("data", {}).get("data-file"))
 
 
 def host_cpu_name() -> str:
@@ -107,49 +92,6 @@ def vehicle_int(value, name: str, minimum: int, maximum: int, step: int = 1) -> 
     return number
 
 
-def adb_endpoint_from_filename(filename: str) -> str:
-    text = filename.split(",", 1)[0]
-    if text.startswith("disconnected:"):
-        text = text[len("disconnected:"):]
-    if text.startswith("tcp:"):
-        text = text[4:]
-    host, separator, port = text.rpartition(":")
-    if separator != ":" or host not in ("127.0.0.1", "localhost") or not port.isdigit():
-        raise RuntimeError(f"QEMU returned an unexpected ADB listener address: {filename}")
-    return f"127.0.0.1:{int(port)}"
-
-
-def _mirrors(table: bytes, size: int) -> list[tuple[int, int, int]]:
-    """Match MachineImage.swift: GPT-derived mirrors, or the pinned NEEV layout."""
-    user = 2 * BOOT_AREA_SIZE
-    fallback = [(0, BOOT_AREA_SIZE, BOOT_AREA_SIZE),
-                (user + 104_875_008, user + 25_660_769_280, 15 * 1_048_576),
-                (user + 3_509_601_280, user + 25_610_437_632, 32 * 1_048_576),
-                (user + 3_543_155_712, user + 25_643_992_064, 16 * 1_048_576)]
-    if (len(table) != 17_408 or table[510:512] != b"\x55\xaa" or
-            table[512:520] != b"EFI PART" or
-            struct.unpack_from("<II", table, 592) != (128, 128)):
-        return fallback
-    parts = {}
-    for entry in range(128):
-        offset = 1024 + 128 * entry
-        if not any(table[offset:offset + 16]):
-            continue
-        first, last = struct.unpack_from("<QQ", table, offset + 32)
-        if last < first or user + (last + 1) * 512 > size:
-            return fallback
-        name = table[offset + 56:offset + 128].decode("utf-16-le", errors="replace").split("\0", 1)[0]
-        if name:
-            parts[name] = (user + first * 512, (last - first + 1) * 512)
-    regions = fallback[:1]
-    for name in ("boot", "recovery", "splash"):
-        source, destination = parts.get(name), parts.get(name + "_mirror")
-        if source is None or destination is None or destination[1] < source[1]:
-            return fallback
-        regions.append((source[0], destination[0], source[1]))
-    return regions
-
-
 class Emulator:
     """start/stop/tap_nav may block; run them on a worker. poll never waits."""
 
@@ -175,30 +117,6 @@ class Emulator:
     def _log_line(self, text: str) -> None:
         if self._log is not None:
             self._log.write((text + "\n").encode("utf-8", errors="replace"))
-
-    def _tool(self, name: str, *args: str) -> bytes:
-        try:
-            result = subprocess.run(
-                [str(self.runtime_dir / name), *args], stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=TOOL_TIMEOUT,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise RuntimeError(f"Could not run {name}. Check the runtime and its bundled DLLs: {exc}") from exc
-        if result.stderr:
-            self._log_line(result.stderr.decode("utf-8", errors="replace"))
-        if result.returncode:
-            detail = (result.stderr or result.stdout).decode("utf-8", errors="replace").strip()
-            raise RuntimeError(f"{name} failed (exit {result.returncode}): {detail or 'check bundled DLLs and the runtime installation'}")
-        return result.stdout
-
-    def _info(self, path: Path) -> dict:
-        try:
-            info = json.loads(self._tool("qemu-img.exe", "info", "--output=json", str(path)))
-            if not isinstance(info, dict) or not isinstance(info.get("virtual-size"), int):
-                raise ValueError("missing image size")
-            return info
-        except (ValueError, TypeError) as exc:
-            raise RuntimeError(f"qemu-img returned invalid image information for {path.name}.") from exc
 
     def _acquire(self, vm: Path) -> None:
         handle = (vm / "vm.lock").open("a+b")
@@ -233,116 +151,57 @@ class Emulator:
         return {"path": os.path.normcase(str(image)), "size": stat.st_size,
                 "mtime_ns": stat.st_mtime_ns, "device": stat.st_dev, "inode": stat.st_ino}
 
-    def _prepare(self, image: Path, vm: Path, info: dict, seed: Path | None) -> tuple[Path, Path]:
-        overlay, otp, metadata = vm / "emmc.qcow2", vm / "otp.bin", vm / "base.json"
-        identity = self._identity(image)
-        if metadata.exists():
+    def _prepare(self, image: Path, vm: Path, identity: dict, seed: Path | None) -> tuple[Path, Path]:
+        metadata = vm / "base.json"
+        overlay, otp = vm / "emmc.qcow2", vm / "otp.bin"
+        if os.path.lexists(metadata):
             try:
                 previous = json.loads(metadata.read_text(encoding="utf-8"))
             except (ValueError, OSError) as exc:
                 raise RuntimeError("Cannot read this VM's base identity; existing state has been left untouched.") from exc
             if previous != identity:
                 raise RuntimeError("The base image has changed since this VM was created. Restore the original base; existing state will not be reset.")
-        elif overlay.exists() or otp.exists():
-            raise RuntimeError("Existing VM state has no base identity. It has been left untouched.")
-        if otp.exists() and otp.stat().st_size != OTP_SIZE:
-            raise RuntimeError("Existing OTP state is not 64 KiB. It has been left untouched.")
-        if overlay.exists():
-            if not otp.exists():
-                raise RuntimeError("Existing VM is missing its OTP state. It will not be recreated or reset.")
-            current = self._info(overlay)
-            backing = current.get("full-backing-filename") or current.get("backing-filename")
-            backing_path = (overlay.parent / backing).resolve() if backing else None
-            if (current.get("format") != "qcow2" or current["virtual-size"] != info["virtual-size"] or
-                    current.get("backing-filename-format") != info["format"] or backing_path != image or
-                    _external_data(current)):
-                raise RuntimeError("Existing overlay does not match this base image. It has been left untouched.")
-            return overlay, otp
-        seed_data = None
-        if not otp.exists():
-            if seed is not None and seed.stat().st_size != OTP_SIZE:
-                raise RuntimeError("The OTP seed must be exactly 64 KiB.")
-            seed_data = seed.read_bytes() if seed is not None else bytes(OTP_SIZE)
-            if len(seed_data) != OTP_SIZE:
-                raise RuntimeError("The OTP seed must be exactly 64 KiB.")
-        with tempfile.TemporaryDirectory(prefix=".prepare-", dir=vm) as staging:
-            stage = Path(staging)
-            target, table_file = stage / "emmc.qcow2", stage / "gpt.raw"
-            self._tool("qemu-img.exe", "create", "-f", "qcow2", "-F", info["format"],
-                       "-b", str(image), str(target))
-            table_file.write_bytes(bytes(17_408))
-            self._tool("qemu-img.exe", "convert", "-n", "--image-opts",
-                       _image_options(image, info["format"], 2 * BOOT_AREA_SIZE, 17_408),
-                       "--target-image-opts", _image_options(table_file, "raw", 0, 17_408))
-            regions = _mirrors(table_file.read_bytes(), info["virtual-size"])
-            entries = []
-            if info["format"] == "qcow2":
-                try:
-                    entries = json.loads(self._tool("qemu-img.exe", "map", "--output=json", str(image)))
-                    if not isinstance(entries, list) or any(
-                            not isinstance(e, dict) or not isinstance(e.get("start"), int) or
-                            not isinstance(e.get("length"), int) for e in entries):
-                        raise ValueError("invalid allocation map")
-                except (ValueError, TypeError) as exc:
-                    raise RuntimeError("qemu-img returned an invalid allocation map.") from exc
-            for source, destination, count in regions:
-                present = any(e.get("data") and e["start"] < destination + count and
-                              e["start"] + e["length"] > destination for e in entries)
-                if not present:
-                    self._tool("qemu-img.exe", "convert", "-n", "--image-opts",
-                               _image_options(image, info["format"], source, count),
-                               "--target-image-opts", _image_options(target, "qcow2", destination, count))
-            if identity != self._identity(image):
+        else:
+            if os.path.lexists(overlay) or os.path.lexists(otp):
+                raise RuntimeError("Existing VM state has no base identity. It has been left untouched.")
+            request(self.runtime_dir, "inspectImage", image=str(image))
+            if self._identity(image) != identity:
                 raise RuntimeError("The base image changed while preparing the VM. Nothing was launched.")
-            if not metadata.exists():
-                staged_metadata = stage / "base.json"
-                staged_metadata.write_text(json.dumps(identity), encoding="utf-8")
-                staged_metadata.replace(metadata)
-            if not otp.exists():
-                staged_otp = stage / "otp.bin"
-                staged_otp.write_bytes(seed_data)
-                staged_otp.replace(otp)
-            target.replace(overlay)
+            # Pin the base before the helper can publish storage, even if its reply is lost.
+            with tempfile.TemporaryDirectory(prefix=".prepare-", dir=vm) as staging:
+                staged = Path(staging) / "base.json"
+                staged.write_text(json.dumps(identity), encoding="utf-8")
+                if os.name == "nt":
+                    staged.rename(metadata)
+                else:
+                    os.link(staged, metadata)
+
+        storage = request(self.runtime_dir, "prepareStorage", image=str(image), vmDirectory=str(vm),
+                          otpSeed=str(seed.resolve()) if seed is not None else None)
+        for field, expected in (("overlay", overlay), ("otp", otp)):
+            value = storage.get(field)
+            if not isinstance(value, str) or Path(value) != expected:
+                raise RuntimeError(f"Gen5W Windows Core returned an invalid storage {field} response.")
         return overlay, otp
 
     def _arguments(self, rom: Path, otp: Path, overlay: Path, logs: Path, *,
                    audio: bool = False, ev6: bool = False, gps: bool = False,
                    gps_latitude: float = 37.5665, gps_longitude: float = 126.9780,
                    adb: bool = False) -> list[str]:
-        machine = (f"gen5w-tcc803x-v1,r5-rom={_option(rom)},r5-boot-size={BOOT_AREA_SIZE},"
-                   "diagnostic-gpc25=high,display-strap=on,diagnostic-micom=on,"
-                   f"audio-path={'internal' if audio else 'off'},"
-                   f"pause-tzc-violation=off,r5-otp={_option(otp)},r5-otp-persistent=on")
-        if audio:
-            # Both amp labels share the modeled stereo sink; keep both stock PCM buses.
-            machine += ",audio-inputs=3,audio-rate=44100,audio-audiodev=gen5w-audio"
+        gps_config = {"enabled": gps}
         if gps:
-            machine += (f",gps=on,gps-latitude={gps_latitude},gps-longitude={gps_longitude},"
-                        "gps-altitude=38,gps-speed-kmh=0,gps-course=0")
-        if adb:
-            machine += ",usb-adb-chardev=gen5w-adb"
-        args = [str(self.runtime_dir / "qemu-system-aarch64.exe"), "-M", machine,
-                "-smp", "6", "-m", "4G", "-accel", "tcg,thread=multi,tb-size=512", "-nodefaults",
-                "-nic", "none", "-display", "sdl,gl=off,show-cursor=on", "-monitor", "none", "-qmp", "stdio",
-                "-global", "emmc.gen5w-partition-writes=on",
-                "-drive", "if=none,id=gen5w-enumeration,node-name=gen5w-emmc-state,"
-                f"format=qcow2,copy-on-read=on,file={_option(overlay)}",
-                "-global", "gen5w-tcc803x-micom-bsp-test.engine-type=1"]
-        if audio:
-            args.extend(["-audiodev", "sdl,id=gen5w-audio,in.voices=0"])
-        if adb:
-            args.extend(["-chardev",
-                         "socket,id=gen5w-adb,host=127.0.0.1,port=0,server=on,wait=off,nodelay=on"])
-        if ev6:
-            args.extend(["-global", "gen5w-tcc803x-micom-bsp-test.vehicle-code=204",
-                         "-global", "gen5w-tcc803x-micom-bsp-test.country-code=1"])
-        for uart in range(6):
-            if uart in (0, 5):
-                args.extend(["-chardev", f"file,id=uart{uart},path={_option(logs / f'uart{uart}.log')}",
-                             "-serial", f"chardev:uart{uart}"])
-            else:
-                args.extend(["-serial", "null"])
-        return args
+            gps_config.update(latitude=gps_latitude, longitude=gps_longitude)
+        result = request(self.runtime_dir, "qemuArguments", rom=str(rom), otp=str(otp),
+                         overlay=str(overlay), logs=str(logs), audio=audio, ev6=ev6,
+                         gps=gps_config, adb=adb)
+        argv = result.get("argv")
+        executable = self.runtime_dir / _QEMU
+        if (not isinstance(argv, list) or not argv
+                or any(not isinstance(arg, str) or "\0" in arg for arg in argv)
+                or Path(argv[0]) != executable):
+            raise RuntimeError("Gen5W Windows Core returned an invalid QEMU arguments response.")
+        argv[0] = str(executable)
+        return argv
 
     @staticmethod
     def _read_qmp(stream, messages: queue.Queue, log_path: Path) -> None:
@@ -474,7 +333,11 @@ class Emulator:
                 filename = device.get("filename")
                 if not isinstance(filename, str):
                     break
-                return adb_endpoint_from_filename(filename)
+                address = request(self.runtime_dir, "adbEndpoint", filename=filename).get("address")
+                match = re.fullmatch(r"127\.0\.0\.1:([0-9]{1,5})", address) if isinstance(address, str) else None
+                if match is None or not 0 < int(match[1]) <= 65535:
+                    raise RuntimeError("Gen5W Windows Core returned an invalid USB ADB listener response.")
+                return address
         raise RuntimeError("QEMU started without the USB ADB listener.")
 
     def start(self, image: Path, rom: Path | None = None, otp_seed: Path | None = None, *,
@@ -491,15 +354,13 @@ class Emulator:
             self._exit_code = None
             self.log_path = None
             try:
-                for name in ("qemu-system-aarch64.exe", "qemu-img.exe", "qemu-io.exe"):
+                for name in (_QEMU, "qemu-img.exe", "qemu-io.exe"):
                     if not (self.runtime_dir / name).is_file():
                         raise RuntimeError(f"Missing {name} in {self.runtime_dir}. Install the custom Windows runtime, not stock QEMU.")
                 image = Path(image).resolve(strict=True)
                 rom = Path(rom).resolve(strict=True) if rom is not None else self.runtime_dir / "bootrom_r5.bin"
                 if not rom.is_file() or rom.stat().st_size == 0:
                     raise RuntimeError(f"Boot ROM is missing or empty: {rom}")
-                if not image.is_file():
-                    raise RuntimeError("Select a self-contained combined eMMC image file.")
                 if gps:
                     gps_latitude = gps_coordinate(gps_latitude, "GPS latitude", -90, 90)
                     gps_longitude = gps_coordinate(gps_longitude, "GPS longitude", -180, 180)
@@ -508,9 +369,6 @@ class Emulator:
                 ambient_c = vehicle_int(ambient_c, "Ambient temperature", 14, 32)
                 driver_temp_c = vehicle_int(driver_temp_c, "Driver temperature", 14, 32)
                 passenger_temp_c = vehicle_int(passenger_temp_c, "Passenger temperature", 14, 32)
-                with image.open("rb") as source:
-                    if source.read(4) in (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"):
-                        raise RuntimeError("An update ZIP is not a combined eMMC image. Select a self-contained raw or qcow2 image.")
                 key = hashlib.sha256(os.path.normcase(str(image)).encode("utf-8")).hexdigest()
                 vm = self.state_dir / key
                 vm.mkdir(parents=True, exist_ok=True)
@@ -529,19 +387,16 @@ class Emulator:
                     f"HIPPO GPS on UART3 at {gps_latitude}, {gps_longitude}; Android clock needs this GPS UTC."
                     if gps else "HIPPO GPS off; the Android clock can stay at --:-- without GPS UTC."))
                 self._log_line("Host network: this board has no Wi-Fi or Ethernet device; QEMU stays at -nic none.")
-                info = self._info(image)
-                if (info.get("format") not in ("raw", "qcow2") or info.get("backing-filename") or
-                        info.get("full-backing-filename") or _external_data(info)):
-                    raise RuntimeError("Expected a self-contained raw or qcow2 combined eMMC image, without backing or external data files.")
-                if info["virtual-size"] < MIN_IMAGE_SIZE:
-                    raise RuntimeError("Image is too small for combined eMMC (boot0 + boot1 + user area). Update ZIPs and split images are not supported.")
-                overlay, otp = self._prepare(image, vm, info, Path(otp_seed) if otp_seed is not None else None)
+                identity = self._identity(image)
+                overlay, otp = self._prepare(image, vm, identity, Path(otp_seed) if otp_seed is not None else None)
+                argv = self._arguments(rom, otp, overlay, logs, audio=audio, ev6=ev6, gps=gps,
+                                       gps_latitude=gps_latitude, gps_longitude=gps_longitude, adb=adb)
+                if self._identity(image) != identity:
+                    raise RuntimeError("The base image changed while preparing the VM. Nothing was launched.")
                 self._qmp_messages = queue.Queue()
                 self._qmp_ready = False
                 self._process = subprocess.Popen(
-                    self._arguments(rom, otp, overlay, logs, audio=audio, ev6=ev6, gps=gps,
-                                    gps_latitude=gps_latitude, gps_longitude=gps_longitude, adb=adb),
-                    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                     stderr=self._log, bufsize=0, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                 self._log_line(tune_windows_process(self._process))
                 threading.Thread(target=self._read_qmp,
@@ -560,7 +415,7 @@ class Emulator:
                     "passenger-temp-c": passenger_temp_c})
                 if self.adb_endpoint:
                     self._log_line(f"USB ADB listener: {self.adb_endpoint}. Guest adbd is not started by the launcher.")
-            except (OSError, RuntimeError) as exc:
+            except (OSError, RuntimeError, ValueError) as exc:
                 message = str(exc)
                 if isinstance(exc, OSError):
                     message = f"Could not start the emulator. Check file access and the runtime's bundled DLLs: {exc}"

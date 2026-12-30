@@ -26,10 +26,11 @@ TIMEOUT = 5
 
 
 class Instance:
-    def __init__(self, qtest, qmp, *, qmp_peer=None):
+    def __init__(self, qtest, qmp, *, qmp_peer=None, micom=None):
         self.qtest = qtest
         self.qmp = qmp
         self.qmp_peer = qmp_peer
+        self.micom = micom
 
     def command(self, name, arguments=None, *, timeout=None):
         request = {"execute": name}

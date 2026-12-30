@@ -23,7 +23,7 @@
 #include "system/dma.h"
 #include "system/address-spaces.h"
 #include "gen5w-display.h"
-#if (defined(__APPLE__) && defined(__aarch64__)) || defined(_WIN32)
+#if defined(__APPLE__) && defined(__aarch64__)
 #define GEN5W_GPU_METAL
 #endif
 #include "gen5w-gpu-exec.h"
@@ -607,16 +607,8 @@ static void gpu_publish_result(Gen5WGPUIdentity *s, unsigned slot)
     if (result == 0x40) {
         qemu_log_mask(LOG_GUEST_ERROR, "gen5w-gpu-exec: unsupported job or "
                       "descriptor configuration; reported JOB_CONFIG_FAULT "
-                      "(backend limitation; stage=%s detail=%s pc=0x%" PRIx64
-                      " header=0x%" PRIx64 " clause=%u tuple=%u fma=0x%08x add=0x%08x"
-                      " attr=%u/%u vtx=%u inst=%u fmt=0x%x type=%u)\n",
-                      exec->unsupported_stage ? exec->unsupported_stage : "unclassified",
-                      exec->unsupported_detail ? exec->unsupported_detail : "none",
-                      exec->debug_pc, exec->debug_header, exec->debug_clause,
-                      exec->debug_tuple, exec->debug_fma, exec->debug_add,
-                      exec->debug_attr_index, exec->debug_attr_count,
-                      exec->debug_attr_vertex, exec->debug_attr_instance,
-                      exec->debug_attr_format, exec->debug_attr_type);
+                      "(backend limitation; stage=%s)\n",
+                      exec->unsupported_stage ? exec->unsupported_stage : "unclassified");
     }
     if (exec->fault_status) {
         qemu_log_mask(LOG_GUEST_ERROR, "gen5w-gpu-exec: slot=%u MMU fault status=0x%x va=0x%" PRIx64 " result=0x%x\n",

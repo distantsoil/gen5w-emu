@@ -1,7 +1,7 @@
-"""Check diagnostic MICOM EV battery and climate frames through UART2.
+"""Check opt-in diagnostic MICOM vehicle telemetry and UART2 isolation.
 
 Run with ``python -m tests.qemu.test_windows_vehicle PATH/TO/qemu-system-aarch64.exe``.
-Only disposable TCG instances and a four-byte spin loader are used.
+Uses a four-byte spin loader and a synthetic UART2 companion, not MICOM firmware.
 """
 
 import argparse
@@ -11,7 +11,7 @@ import tempfile
 import time
 
 from tests.qemu.test_windows_nav import (
-    UART, configure_uart, expect_error, instance, qom_arguments, read, receive,
+    RX_EMPTY, TAP, UART, configure_uart, expect_error, instance, qom_arguments, read, receive,
 )
 
 
@@ -89,10 +89,55 @@ def collect_until_idle(vm, idle=0.2, timeout=5):
     raise TimeoutError("UART2 vehicle snapshot timed out")
 
 
-def send_startup(vm):
-    for byte in STARTUP:
+BATTERY_QUERY = frame(0x01, 0x9b, snd=0x8a, rcv=0x01)
+
+
+def send(vm, data):
+    for byte in data:
         vm.call(f"writel {UART:#x} {byte:#x}")
+
+
+def send_startup(vm):
+    send(vm, STARTUP)
     drain(vm, STARTUP_REPLY_SIZE)
+
+
+def expect_no_uart_reply(vm):
+    deadline = time.monotonic() + 0.2
+    while time.monotonic() < deadline:
+        assert read(vm, 0x18) & RX_EMPTY, f"unexpected UART2 reply: {read(vm) & 0xff:#04x}"
+        time.sleep(0.001)
+
+
+def reject_vehicle_controls(vm, message):
+    for name, value in (("battery-soc", 50), ("ev-range-km", 180), ("ambient-c", 20),
+                        ("driver-temp-c", 24), ("passenger-temp-c", 25)):
+        expect_error(vm, "qom-set", qom_arguments(name, value), message)
+
+
+def vehicle_peer_off(vm):
+    configure_uart(vm)
+    vm.command("cont")
+    reject_vehicle_controls(vm, "vehicle-peer=on")
+    # The legacy startup handshake still works, but neither it nor a query adds telemetry.
+    send_startup(vm)
+    send(vm, BATTERY_QUERY)
+    expect_no_uart_reply(vm)
+
+
+def external_vehicle_peer(vm):
+    configure_uart(vm)
+    vm.command("cont")
+    reject_vehicle_controls(vm, "external MICOM companion")
+    for request in (STARTUP, BATTERY_QUERY):
+        send(vm, request)
+        forwarded = vm.micom.read(len(request))
+        assert forwarded == request, (forwarded.hex(), request.hex())
+    expect_no_uart_reply(vm)
+    reply = frame(0xc4, 0x14, b"\x2d")
+    vm.micom.write(reply)
+    vm.micom.flush()
+    receive(vm, reply)
 
 
 def main():
@@ -103,7 +148,11 @@ def main():
     with tempfile.TemporaryDirectory(prefix="gen5w vehicle, ") as temporary:
         root = Path(temporary)
         (root / "spin.bin").write_bytes(struct.pack("<I", 0x14000000))
-        with instance(qemu, root, "vehicle") as vm:
+        with instance(qemu, root, "vehicle-default") as vm:
+            vehicle_peer_off(vm)
+        with instance(qemu, root, "vehicle-external", external=True, vehicle_peer=True) as vm:
+            external_vehicle_peer(vm)
+        with instance(qemu, root, "vehicle", vehicle_peer=True) as vm:
             configure_uart(vm)
             assert vm.command("qom-get", {"path": "/machine", "property": "battery-soc"}) == 80
             expect_error(vm, "qom-set", qom_arguments("battery-soc", 42), "steps of 5")
@@ -117,8 +166,9 @@ def main():
             updated = collect_until_idle(vm)
             assert expected_snapshot(soc=50, range_km=180, driver=24) in updated
             vm.command("qom-set", qom_arguments())
-            receive(vm, bytes.fromhex("ff408401870100030015aa ff408401870100030005ba"))
-    print("EV battery, range, climate frames, SOC validation and NAV after snapshot passed.")
+            receive(vm, TAP)
+    print("Default-off vehicle peer, external UART2 forwarding, opt-in EV battery, range, "
+          "climate frames, SOC validation and NAV after snapshot passed.")
 
 
 if __name__ == "__main__":

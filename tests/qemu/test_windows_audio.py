@@ -1,6 +1,7 @@
 """Check native Windows audio initialization and actual modeled PCM without firmware.
 
-Run with ``python -m tests.qemu.test_windows_audio PATH/TO/qemu-system-aarch64.exe``.
+Run with ``python -m tests.qemu.test_windows_audio PATH/TO/qemu-system-aarch64.exe``
+with Gen5WWindowsCore.exe next to QEMU.
 SDL audio is initialized while paused; synthetic PCM goes only to disposable
 WAV files, never the speakers. This does not establish live guest audibility.
 """
@@ -16,7 +17,7 @@ import tempfile
 import time
 import wave
 
-from supervisor.windows.runtime import Emulator, _option
+from supervisor.windows.core import request
 from tests.qemu.test_windows_display import Instance, TIMEOUT, stop
 
 
@@ -27,11 +28,17 @@ BUFFER = 0x20100000
 SAMPLE = struct.pack("<hh", 12000, -9000)
 
 
+def qemu_path(path):
+    return str(path).replace(",", ",,")
+
+
 @contextmanager
 def instance(qemu, root, label, *, audio, wav=None):
-    launch = Emulator(qemu.parent, root)._arguments(
-        root / "unused-rom", root / "unused-otp", root / "unused-overlay", root,
-        audio=audio)
+    rom = qemu.parent / "bootrom_r5.bin"
+    launch = request(qemu.parent, "qemuArguments",
+                     rom=str(rom if rom.is_file() else root / "spin.bin"),
+                     overlay=str(root / "unused-overlay"), otp=str(root / "unused-otp"),
+                     logs=str(root), audio=audio)["argv"]
     # Keep the launcher's audio settings, but never open a ROM, OTP or disk.
     fields = launch[launch.index("-M") + 1].split(",")
     machine = ",".join([fields[0], "diagnostic-psci=on"] + [
@@ -49,14 +56,14 @@ def instance(qemu, root, label, *, audio, wav=None):
         command = [str(qemu), "-M", machine, "-m", "4G", "-accel", "tcg,thread=single",
                    "-nodefaults", "-nic", "none", "-display", "none", "-serial", "none",
                    "-monitor", "none", "-S", "-qtest-log", str(root / f"{label}-qtest.log"),
-                   "-device", f"loader,file={_option(root / 'spin.bin')},"
+                   "-device", f"loader,file={qemu_path(root / 'spin.bin')},"
                    "addr=0x20000000,cpu-num=0,force-raw=on",
                    "-qtest", f"tcp:127.0.0.1:{listeners[0].getsockname()[1]}",
                    "-qmp", f"tcp:127.0.0.1:{listeners[1].getsockname()[1]}"]
         if audio:
             backend = launch[launch.index("-audiodev") + 1]
             if wav is not None:
-                backend = backend.replace("sdl,", "wav,", 1) + f",path={_option(wav)}"
+                backend = backend.replace("sdl,", "wav,", 1) + f",path={qemu_path(wav)}"
             command += ["-audiodev", backend]
         process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
         stack.callback(stop, process)

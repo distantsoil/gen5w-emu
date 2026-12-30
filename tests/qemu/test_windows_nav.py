@@ -25,10 +25,10 @@ WELCOME = bytes.fromhex("ff4dc300cd01000201be")
 
 
 @contextmanager
-def instance(qemu, root, label, *, micom=True, external=False):
+def instance(qemu, root, label, *, micom=True, external=False, vehicle_peer=False):
     with ExitStack() as stack:
         listeners = []
-        for _ in range(2):
+        for _ in range(3 if external else 2):
             listener = stack.enter_context(socket.socket())
             listener.bind(("127.0.0.1", 0))
             listener.listen(1)
@@ -46,20 +46,25 @@ def instance(qemu, root, label, *, micom=True, external=False):
                    "addr=0x20000000,cpu-num=0,force-raw=on",
                    "-qtest", f"tcp:127.0.0.1:{listeners[0].getsockname()[1]}",
                    "-qmp", f"tcp:127.0.0.1:{listeners[1].getsockname()[1]}"]
+        if vehicle_peer:
+            command += ["-global", "gen5w-tcc803x-micom-bsp-test.vehicle-peer=on"]
         if external:
             command += ["-chardev", "null,id=micom-gpio", "-global",
-                        "gen5w-tcc803x-micom-bsp-test.gpio-chardev=micom-gpio"]
+                        "gen5w-tcc803x-micom-bsp-test.gpio-chardev=micom-gpio",
+                        "-serial", "null",
+                        "-serial", f"tcp:127.0.0.1:{listeners[2].getsockname()[1]}"]
         process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
         stack.callback(stop, process)
         try:
             streams = []
-            for listener in listeners:
+            for index, listener in enumerate(listeners):
                 peer, _ = listener.accept()
                 stack.enter_context(peer)
                 peer.settimeout(TIMEOUT)
-                streams.append(stack.enter_context(peer.makefile("rwb", buffering=0)))
+                # The companion reads complete frames; QMP and qtest use unbuffered requests.
+                streams.append(stack.enter_context(peer.makefile("rwb", buffering=-1 if index == 2 else 0)))
             assert "QMP" in json.loads(streams[1].readline())
-            vm = Instance(*streams)
+            vm = Instance(*streams[:2], micom=streams[2] if external else None)
             vm.command("qmp_capabilities")
             yield vm
             vm.command("quit")

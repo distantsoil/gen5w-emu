@@ -20,6 +20,10 @@ def default_state_dir():
 
 
 def default_runtime_dir():
+    import sys
+
+    if getattr(sys, "frozen", False):
+        return str(Path(sys.executable).parent / "runtime")
     override = os.environ.get("GEN5W_QEMU_DIR")
     if override:
         return override
@@ -198,7 +202,7 @@ class Launcher:
         message = ttk.Label(body, textvariable=self.message, wraplength=720)
         message.grid(row=5, sticky="ew")
         self.wrapped.append(message)
-        self._hint(body, "Windows: CPU rendering · diagnostic MICOM · sound off by default", 6, (16, 0))
+        self._hint(body, "Vulkan when available, otherwise CPU · diagnostic MICOM · sound off by default", 6, (16, 0))
         body.bind("<Configure>", self._wrap)
         self.tabs.bind("<<NotebookTabChanged>>", lambda _: self._controls())
         if settings.get("image"):
